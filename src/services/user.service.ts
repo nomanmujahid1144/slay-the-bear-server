@@ -10,6 +10,7 @@ import { stripe } from './stripe.service';
 import { PasswordUtil } from '../utils/password';
 import { RevocationService } from '../utils/redis';
 import { deleteUserFolderFromSupabase } from '../utils/fileUpload';
+import { EmailService } from './email.service';
 
 export class UserService {
   /**
@@ -529,13 +530,29 @@ export class UserService {
         });
       }
 
+      const iapPlatform = activeIap ? (activeIap.platform as string) : (user.iapPlatform ?? null);
+
+      // Confirmation email — best effort, the account is already deleted
+      try {
+        await EmailService.sendAccountDeletedEmail(user.email, userId, user.firstName, {
+          stripeSubscriptionCancelled,
+          hasActiveIapSubscription: !!activeIap,
+          iapPlatform,
+        });
+      } catch (emailError: any) {
+        logger.warn('Account deletion: confirmation email failed', {
+          userId,
+          error: emailError.message,
+        });
+      }
+
       logger.info(`Account permanently deleted: ${userId}`);
 
       return {
         message: 'Your account has been permanently deleted.',
         stripeSubscriptionCancelled,
         hasActiveIapSubscription: !!activeIap,
-        iapPlatform: activeIap ? (activeIap.platform as string) : (user.iapPlatform ?? null),
+        iapPlatform,
       };
     } catch (error: any) {
       logger.error('Delete account error', { error: error.message, userId });

@@ -9,19 +9,25 @@ import { ApiError } from '../utils/ApiError';
 import { VerificationEmail } from '../emails/VerificationEmail';
 import { ResetPassword } from '../emails/ResetPassword';
 import { MessageOnPasswordChange } from '../emails/MessageOnPasswordChange';
+import { AccountDeleted } from '../emails/AccountDeleted';
 import { JSX } from 'react';
 import { OTPUtil } from '../utils/otp';
 
 // Initialize Resend
 const resend = new Resend(config.RESEND_API_KEY);
 
-export type EmailType = 'VERIFY' | 'RESET' | 'CHANGE_PASSWORD';
+export type EmailType = 'VERIFY' | 'RESET' | 'CHANGE_PASSWORD' | 'ACCOUNT_DELETED';
 
 interface SendEmailParams {
   email: string;
   emailType: EmailType;
   userId: string;
   username: string;
+  accountDeletion?: {
+    stripeSubscriptionCancelled: boolean;
+    hasActiveIapSubscription: boolean;
+    iapPlatform: string | null;
+  };
 }
 
 export class EmailService {
@@ -29,7 +35,7 @@ export class EmailService {
    * Send email based on type (VERIFY, RESET, CHANGE_PASSWORD)
    * Converts the existing sendEmail function from helpers/mailer.js
    */
-  static async sendEmail({ email, emailType, userId, username }: SendEmailParams) {
+  static async sendEmail({ email, emailType, userId, username, accountDeletion }: SendEmailParams) {
     try {
       logger.info(`Sending ${emailType} email to ${email}`);
 
@@ -74,6 +80,14 @@ export class EmailService {
       } else if (emailType === 'CHANGE_PASSWORD') {
         subject = `${username}, your Slaythebear.com password has been changed`;
         body = MessageOnPasswordChange({ username });
+      } else if (emailType === 'ACCOUNT_DELETED') {
+        subject = `${username}, your Slaythebear.com account has been deleted`;
+        body = AccountDeleted({
+          username,
+          stripeSubscriptionCancelled: accountDeletion?.stripeSubscriptionCancelled,
+          hasActiveIapSubscription: accountDeletion?.hasActiveIapSubscription,
+          iapPlatform: accountDeletion?.iapPlatform,
+        });
       } else {
         throw ApiError.badRequest('Invalid email type');
       }
@@ -126,6 +140,26 @@ export class EmailService {
       emailType: 'CHANGE_PASSWORD',
       userId,
       username,
+    });
+  }
+
+  // Send account deleted confirmation email to user
+  static async sendAccountDeletedEmail(
+    email: string,
+    userId: string,
+    username: string,
+    accountDeletion: {
+      stripeSubscriptionCancelled: boolean;
+      hasActiveIapSubscription: boolean;
+      iapPlatform: string | null;
+    }
+  ) {
+    return this.sendEmail({
+      email,
+      emailType: 'ACCOUNT_DELETED',
+      userId,
+      username,
+      accountDeletion,
     });
   }
 }
