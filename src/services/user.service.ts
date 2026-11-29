@@ -1,5 +1,5 @@
 import { db } from '../db';
-import { users, subscriptions, subscriptionEntries } from '../db/schema';
+import { users, subscriptions, subscriptionEntries, iapTransactions } from '../db/schema';
 import { eq, desc } from 'drizzle-orm';
 import { ApiError } from '../utils/ApiError';
 import { logger } from '../utils/logger';
@@ -7,6 +7,9 @@ import { Plan } from '../constants/enums';
 import type { UserResponse } from '../types';
 import type { Location } from '../types/user/location.types';
 import { stripe } from './stripe.service';
+import { PasswordUtil } from '../utils/password';
+import { RevocationService } from '../utils/redis';
+import { deleteUserFolderFromSupabase } from '../utils/fileUpload';
 
 export class UserService {
   /**
@@ -331,6 +334,211 @@ export class UserService {
       logger.info(`Customer ID updated for user: ${userId}`);
     } catch (error: any) {
       logger.error('Update customer ID error', { error: error.message, userId });
+      throw error instanceof ApiError ? error : ApiError.internal(error.message);
+    }
+  }
+
+  // ── Account deletion ─────────────────────────────────────────────────────
+
+  /**
+   * Stripe subscriptions that are still live for a customer
+   * (anything that is not already canceled / expired).
+   */
+  private static async getLiveStripeSubscriptions(customerId: string) {
+    const list = await stripe.subscriptions.list({
+      customer: customerId,
+      status: 'all',
+      limit: 100,
+    });
+
+    return list.data.filter(
+      (sub) => sub.status !== 'canceled' && sub.status !== 'incomplete_expired'
+    );
+  }
+
+  /**
+   * The user's currently active Apple / Google subscription, if any.
+   * These can only be cancelled by the user in the App Store / Play Store.
+   */
+  private static async getActiveIapTransaction(userId: string) {
+    const rows = await db
+      .select()
+      .from(iapTransactions)
+      .where(eq(iapTransactions.userId, userId));
+
+    const now = new Date();
+
+    return (
+      rows.find((row) => {
+        const status = row.status as string;
+        if (status === 'grace_period') return true;
+        if (status !== 'active') return false;
+        return !row.expiryDate || new Date(row.expiryDate) > now;
+      }) ?? null
+    );
+  }
+
+  /**
+   * Account Deletion — pre-check
+   * Lets the client show the right warning before asking the user to confirm.
+   */
+  static async getAccountDeletionInfo(userId: string): Promise<{
+    hasStripeSubscription: boolean;
+    hasIapSubscription: boolean;
+    iapPlatform: string | null;
+    planEndDate: Date | null;
+  }> {
+    try {
+      logger.info(`Getting account deletion info for user: ${userId}`);
+
+      const user = await this.getUserById(userId);
+
+      let hasStripeSubscription = false;
+      if (user.customerId) {
+        try {
+          const liveSubs = await this.getLiveStripeSubscriptions(user.customerId);
+          hasStripeSubscription = liveSubs.length > 0;
+        } catch (stripeError: any) {
+          // Don't block the pre-check — deletion itself re-checks Stripe
+          logger.warn('Could not check Stripe subscriptions for deletion info', {
+            userId,
+            error: stripeError.message,
+          });
+        }
+      }
+
+      const activeIap = await this.getActiveIapTransaction(userId);
+
+      const localSubscription = await db
+        .select({ endDate: subscriptions.endDate })
+        .from(subscriptions)
+        .where(eq(subscriptions.userId, userId))
+        .limit(1);
+
+      return {
+        hasStripeSubscription,
+        hasIapSubscription: !!activeIap,
+        iapPlatform: activeIap ? (activeIap.platform as string) : null,
+        planEndDate: localSubscription[0]?.endDate ?? null,
+      };
+    } catch (error: any) {
+      logger.error('Get account deletion info error', { error: error.message, userId });
+      throw error instanceof ApiError ? error : ApiError.internal(error.message);
+    }
+  }
+
+  /**
+   * Delete Account (permanent)
+   *
+   * Order matters:
+   *  1. verify password
+   *  2. cancel Stripe subscriptions immediately — if this fails we stop, so a
+   *     user is never left deleted-but-still-billed
+   *  3. delete the user row — every linked table is removed by ON DELETE CASCADE
+   *  4. best-effort cleanup (sessions, profile pictures) — never fails the request
+   */
+  static async deleteAccount(
+    userId: string,
+    password: string
+  ): Promise<{
+    message: string;
+    stripeSubscriptionCancelled: boolean;
+    hasActiveIapSubscription: boolean;
+    iapPlatform: string | null;
+  }> {
+    try {
+      logger.info(`Account deletion requested for user: ${userId}`);
+
+      const existingUser = await db
+        .select()
+        .from(users)
+        .where(eq(users.id, userId))
+        .limit(1);
+
+      if (existingUser.length === 0) {
+        throw ApiError.notFound('User not found');
+      }
+
+      const user = existingUser[0];
+
+      // 1. Verify password (400, not 401 — a 401 would make the web client
+      //    try a token refresh and redirect to login)
+      const validPassword = await PasswordUtil.compare(password, user.password);
+      if (!validPassword) {
+        throw ApiError.badRequest('Incorrect password. Please try again.');
+      }
+
+      // Apple / Google subscriptions can't be cancelled from our side
+      const activeIap = await this.getActiveIapTransaction(userId);
+
+      // 2. Cancel Stripe subscriptions immediately (no refund, no final invoice)
+      let stripeSubscriptionCancelled = false;
+      if (user.customerId) {
+        let liveSubs;
+        try {
+          liveSubs = await this.getLiveStripeSubscriptions(user.customerId);
+        } catch (stripeError: any) {
+          logger.error('Account deletion: could not list Stripe subscriptions', {
+            userId,
+            error: stripeError.message,
+          });
+          throw ApiError.internal(
+            'We could not verify your subscription status. Your account was not deleted. Please try again.'
+          );
+        }
+
+        for (const sub of liveSubs) {
+          try {
+            await stripe.subscriptions.cancel(sub.id);
+            stripeSubscriptionCancelled = true;
+          } catch (stripeError: any) {
+            // Already gone on Stripe's side — nothing to cancel
+            if (stripeError?.code === 'resource_missing') continue;
+
+            logger.error('Account deletion: Stripe cancel failed', {
+              userId,
+              subscriptionId: sub.id,
+              error: stripeError.message,
+            });
+            throw ApiError.internal(
+              'We could not cancel your subscription. Your account was not deleted. Please try again.'
+            );
+          }
+        }
+      }
+
+      // 3. Delete the user — cascades to subscriptions, billing entries, IAP
+      //    transactions, referrals, calculator history, Tradier connection and
+      //    all education data (progress, XP, badges, quiz + daily challenge attempts)
+      await db.transaction(async (tx) => {
+        // referred_by is a plain uuid column (not a foreign key) — clear it on
+        // users this account referred so nothing points at a deleted id
+        await tx.update(users).set({ referredBy: null }).where(eq(users.referredBy, userId));
+        await tx.delete(users).where(eq(users.id, userId));
+      });
+
+      // 4. Cleanup — best effort, the account is already gone
+      await RevocationService.revokeAllForUser(userId);
+
+      try {
+        await deleteUserFolderFromSupabase(userId);
+      } catch (cleanupError: any) {
+        logger.warn('Account deletion: profile picture cleanup failed', {
+          userId,
+          error: cleanupError.message,
+        });
+      }
+
+      logger.info(`Account permanently deleted: ${userId}`);
+
+      return {
+        message: 'Your account has been permanently deleted.',
+        stripeSubscriptionCancelled,
+        hasActiveIapSubscription: !!activeIap,
+        iapPlatform: activeIap ? (activeIap.platform as string) : (user.iapPlatform ?? null),
+      };
+    } catch (error: any) {
+      logger.error('Delete account error', { error: error.message, userId });
       throw error instanceof ApiError ? error : ApiError.internal(error.message);
     }
   }

@@ -26,3 +26,7 @@ export * from './user-education-progress.schema';
 export * from './xp-ledger.schema';
 export * from './user-badge.schema';
 export * from './user-daily-challenge.schema';
+
+
+export * from './daily-challenge-question.schema';
+export * from './user-daily-challenge-attempt.schema';

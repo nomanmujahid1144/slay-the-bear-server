@@ -103,6 +103,13 @@ export const changePasswordSchema = z.object({
   }),
 });
 
+// Delete Account Schema
+export const deleteAccountSchema = z.object({
+  body: z.object({
+    password: z.string().min(1, 'Password is required'),
+  }),
+});
+
 // Refresh Token Schema
 // export const refreshTokenSchema = z.object({
 //   body: z.object({

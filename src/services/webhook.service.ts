@@ -341,7 +341,9 @@ export class WebhookService {
       .limit(1);
 
     if (userRows.length === 0) {
-      throw new Error(`User not found for customer: ${customerId}`);
+      // User deleted their account — acknowledge so Stripe stops retrying
+      logger.warn(`subscription.updated: no user found for customer ${customerId} (account may be deleted)`);
+      return;
     }
 
     const userId = userRows[0].id;
@@ -392,7 +394,10 @@ export class WebhookService {
       .limit(1);
 
     if (user.length === 0) {
-      throw new Error(`User not found for customer: ${customerId}`);
+      // User deleted their account (we cancel their Stripe subscription as part of
+      // deletion, which fires this event) — acknowledge so Stripe stops retrying
+      logger.warn(`subscription.deleted: no user found for customer ${customerId} (account may be deleted)`);
+      return;
     }
 
     const userId = user[0].id;
@@ -477,7 +482,11 @@ export class WebhookService {
       .where(eq(users.customerId, customerId))
       .limit(1);
 
-    if (userRows.length === 0) throw new Error(`User not found for customer: ${customerId}`);
+    if (userRows.length === 0) {
+      // User deleted their account — acknowledge so Stripe stops retrying
+      logger.warn(`invoice.payment_succeeded: no user found for customer ${customerId} (account may be deleted)`);
+      return;
+    }
 
     const userId = userRows[0].id;
 

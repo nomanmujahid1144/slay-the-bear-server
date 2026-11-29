@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { UserController } from '../controllers/user.controller';
 import { authenticate } from '../middlewares/auth.middleware';
 import { validate } from '../middlewares/validate.middleware';
-import { updateProfileSchema, validateReferralCodeSchema } from '../validators/auth.validator';
+import { updateProfileSchema, validateReferralCodeSchema, deleteAccountSchema } from '../validators/auth.validator';
 import { upload } from '../middlewares/upload.middleware';
 
 const router = Router();
@@ -39,5 +39,19 @@ router.get('/subscription', authenticate, UserController.getSubscription);
  * @access  Private (requires authentication)
  */
 router.get('/billing', authenticate, UserController.getBillingDetails);
+
+/**
+ * @route   GET /api/users/delete-account/info
+ * @desc    Subscriptions affected by deleting the account (pre-check for the confirmation screen)
+ * @access  Private (requires authentication)
+ */
+router.get('/delete-account/info', authenticate, UserController.getAccountDeletionInfo);
+
+/**
+ * @route   POST /api/users/delete-account
+ * @desc    Permanently delete the account (password required)
+ * @access  Private (requires authentication)
+ */
+router.post('/delete-account', authenticate, validate(deleteAccountSchema), UserController.deleteAccount);
 
 export default router;

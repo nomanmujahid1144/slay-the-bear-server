@@ -440,6 +440,17 @@ export class AuthService {
       // Verify refresh token
       const payload = JWTUtil.verifyRefreshToken(refreshToken);
 
+      // Reject refresh for accounts that no longer exist (e.g. deleted)
+      const existingUser = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, payload.sub))
+        .limit(1);
+
+      if (existingUser.length === 0) {
+        throw ApiError.unauthorized('Invalid refresh token');
+      }
+
       // Generate new access token
       const accessToken = JWTUtil.generateAccessToken({
         sub: payload.sub,

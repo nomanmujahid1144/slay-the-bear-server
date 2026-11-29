@@ -83,3 +83,23 @@ export async function deleteFromSupabase(
     console.error('Delete file error:', error);
   }
 }
+
+/**
+ * Delete every file in a user's folder (used on account deletion)
+ */
+export async function deleteUserFolderFromSupabase(userId: string): Promise<void> {
+  try {
+    const { data: files, error } = await supabase.storage
+      .from(BUCKET_NAME)
+      .list(userId, { limit: 1000 });
+
+    if (error) throw error;
+    if (!files || files.length === 0) return;
+
+    await supabase.storage
+      .from(BUCKET_NAME)
+      .remove(files.map((file) => `${userId}/${file.name}`));
+  } catch (error: any) {
+    console.error('Delete user folder error:', error);
+  }
+}

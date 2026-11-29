@@ -11,13 +11,17 @@ import {
     xpLedger,
     userBadges,
     userDailyChallenges,
+    dailyChallengeQuestions,
+    userDailyChallengeAttempts,
+    DAILY_CHALLENGE_CONFIG,
+    DAILY_ATTEMPT_STATUS,
     XP_REWARDS,
     XP_REASONS,
     BADGE_DEFINITIONS,
     type QuizQuestion,
 } from '../db/schema/education';
 import { users } from '../db/schema';
-import { eq, and, desc, sql } from 'drizzle-orm';
+import { eq, and, desc, asc, sql, inArray, gte } from 'drizzle-orm';
 import { ApiError } from '../utils/ApiError';
 import { logger } from '../utils/logger';
 
@@ -64,6 +68,103 @@ export class EducationService {
 
         logger.info(`Created education progress for user: ${userId}`);
         return newProgress;
+    }
+
+    /**
+     * Work out where the user should continue learning
+     * Rule: first unfinished module in the HIGHEST unlocked level — so a user who
+     * tested out of a level (passed its level quiz) is sent to the next level.
+     * Falls back to lower levels, then to "review" when everything is finished.
+     * Module finished = every lesson in it is in completedLessons
+     * (completedModules is never written, so it is not used here)
+     */
+    private static async getContinueLearning(
+        unlockedLevels: string[],
+        completedLessons: string[]
+    ) {
+        const levels = (await db
+            .select()
+            .from(educationLevels)
+            .orderBy(educationLevels.order))
+            .filter(l => l.isActive && unlockedLevels.includes(l.slug));
+
+        // Highest unlocked level first
+        const candidates = [...levels].reverse();
+
+        let reviewTarget: { level: typeof levels[number]; module: any; lessons: any[] } | null = null;
+
+        for (const level of candidates) {
+            const modules = await db
+                .select()
+                .from(educationModules)
+                .where(eq(educationModules.levelId, level.id))
+                .orderBy(educationModules.order);
+
+            for (const module of modules) {
+                const lessons = await db
+                    .select({
+                        slug: educationLessons.slug,
+                        title: educationLessons.title,
+                        order: educationLessons.order,
+                    })
+                    .from(educationLessons)
+                    .where(eq(educationLessons.moduleId, module.id))
+                    .orderBy(educationLessons.order);
+
+                if (lessons.length === 0) continue;
+
+                const doneCount = lessons.filter(l => completedLessons.includes(l.slug)).length;
+                const nextIndex = lessons.findIndex(l => !completedLessons.includes(l.slug));
+
+                if (nextIndex !== -1) {
+                    return {
+                        mode: 'resume' as const,
+                        levelSlug: level.slug,
+                        levelTitle: level.title,
+                        module: {
+                            slug: module.slug,
+                            title: module.title,
+                            description: module.description,
+                            xpReward: module.xpReward,
+                            estimatedMinutes: module.estimatedMinutes,
+                            totalLessons: lessons.length,
+                            completedLessons: doneCount,
+                        },
+                        nextLessonSlug: lessons[nextIndex].slug,
+                        nextLessonTitle: lessons[nextIndex].title,
+                        nextLessonNumber: nextIndex + 1,
+                    };
+                }
+
+                // Remember the first module of the highest level for review mode
+                if (!reviewTarget) {
+                    reviewTarget = { level, module, lessons };
+                }
+            }
+        }
+
+        if (reviewTarget) {
+            const { level, module, lessons } = reviewTarget;
+            return {
+                mode: 'review' as const,
+                levelSlug: level.slug,
+                levelTitle: level.title,
+                module: {
+                    slug: module.slug,
+                    title: module.title,
+                    description: module.description,
+                    xpReward: module.xpReward,
+                    estimatedMinutes: module.estimatedMinutes,
+                    totalLessons: lessons.length,
+                    completedLessons: lessons.length,
+                },
+                nextLessonSlug: lessons[0].slug,
+                nextLessonTitle: lessons[0].title,
+                nextLessonNumber: 1,
+            };
+        }
+
+        return null;
     }
 
     /**
@@ -931,6 +1032,8 @@ export class EducationService {
                 .where(eq(userBadges.userId, userId))
                 .orderBy(desc(userBadges.earnedAt));
 
+            const continueLearning = await this.getContinueLearning(unlockedLevels, completedLessons);
+
             logger.info(`Progress retrieved for user: ${userId}`);
 
             return {
@@ -941,6 +1044,7 @@ export class EducationService {
                 completedLessonsCount: completedLessons.length,
                 completedModulesCount: completedModules.length,
                 unlockedLevels,
+                continueLearning,
                 badges: badges.map(b => ({
                     slug: b.badgeSlug,
                     name: b.badgeName,
@@ -1040,8 +1144,72 @@ export class EducationService {
         }
     }
 
+    // ============================================
+    // DAILY CHALLENGE
+    // 5 questions picked by the user's current level
+    // 80% to pass — max 3 attempts per UTC day
+    // XP: 150 (attempt 1) / 100 (attempt 2) / 50 (attempt 3) — only on a pass
+    // ============================================
+
     /**
-     * Get today's daily challenge for user
+     * Get today's challenge row for the user — creates it if missing
+     * Picks the earliest row so duplicates (double request) converge on one
+     */
+    private static async getOrCreateTodayChallenge(userId: string, today: string) {
+        const findToday = () => db
+            .select()
+            .from(userDailyChallenges)
+            .where(
+                and(
+                    eq(userDailyChallenges.userId, userId),
+                    eq(userDailyChallenges.challengeDate, today)
+                )
+            )
+            .orderBy(asc(userDailyChallenges.createdAt), asc(userDailyChallenges.id))
+            .limit(1);
+
+        const existing = await findToday();
+        if (existing.length > 0) {
+            return existing[0];
+        }
+
+        // Create today's challenge
+        const challenges = [
+            { title: 'Slay the Bear Daily Quiz', description: 'Answer 5 questions picked for your level. Score 80% to earn XP!' },
+            { title: 'Daily Market Mind Challenge', description: 'Five questions to sharpen your investing knowledge. Beat the bear!' },
+            { title: 'Your Daily Finance Workout', description: 'A quick 5-question workout matched to your learning level.' },
+            { title: 'Five Questions, One Goal', description: 'Get 4 out of 5 right to complete today\'s challenge.' },
+            { title: 'Sharpen Your Investing Skills', description: 'Test what you have learned with questions for your level.' },
+            { title: 'Test Your Money Smarts', description: 'Quick-fire questions on the topics you are learning right now.' },
+            { title: 'Beat the Bear Today', description: 'Pass today\'s quiz to keep your learning momentum going.' },
+        ];
+
+        // Pick a challenge based on day of year to rotate them
+        const dayOfYear = Math.floor(
+            (new Date().getTime() - new Date(new Date().getFullYear(), 0, 0).getTime()) / 86400000
+        );
+        const challenge = challenges[dayOfYear % challenges.length];
+
+        await db
+            .insert(userDailyChallenges)
+            .values({
+                userId,
+                challengeDate: today,
+                title: challenge.title,
+                description: challenge.description,
+                xpReward: DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[0],
+                completed: false,
+            });
+
+        logger.info(`Daily challenge created for user: ${userId}`);
+
+        // Re-read so a parallel request always resolves to the same row
+        const created = await findToday();
+        return created[0];
+    }
+
+    /**
+     * Get today's daily challenge for user — with attempts info
      * GET /api/education/daily-challenge
      */
     static async getDailyChallenge(userId: string) {
@@ -1049,54 +1217,43 @@ export class EducationService {
             logger.info(`Getting daily challenge for user: ${userId}`);
 
             const today = new Date().toISOString().split('T')[0];
+            const challenge = await this.getOrCreateTodayChallenge(userId, today);
 
-            // Check if challenge exists for today
-            const existing = await db
+            const attempts = await db
                 .select()
-                .from(userDailyChallenges)
-                .where(
-                    and(
-                        eq(userDailyChallenges.userId, userId),
-                        eq(userDailyChallenges.challengeDate, today)
-                    )
-                )
-                .limit(1);
+                .from(userDailyChallengeAttempts)
+                .where(eq(userDailyChallengeAttempts.challengeId, challenge.id))
+                .orderBy(asc(userDailyChallengeAttempts.attemptNumber));
 
-            if (existing.length > 0) {
-                return existing[0];
+            const maxAttempts = DAILY_CHALLENGE_CONFIG.MAX_ATTEMPTS;
+            const attemptsUsed = attempts.length;
+            const attemptsRemaining = Math.max(0, maxAttempts - attemptsUsed);
+            const inProgress = attempts.find(a => a.status === DAILY_ATTEMPT_STATUS.IN_PROGRESS);
+            const xpEarned = attempts.reduce((sum, a) => sum + a.xpAwarded, 0);
+
+            // XP for the attempt the user would play next (0 when nothing is left)
+            let nextAttemptXp = 0;
+            if (!challenge.completed) {
+                if (inProgress) {
+                    nextAttemptXp = DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[inProgress.attemptNumber - 1] ?? 0;
+                } else if (attemptsUsed < maxAttempts) {
+                    nextAttemptXp = DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[attemptsUsed] ?? 0;
+                }
             }
 
-            // Create today's challenge
-            const challenges = [
-                { title: 'The Bear Market Survival Quiz', description: 'Answer 3 questions about market downturns. Beat the bear!' },
-                { title: 'Compound Interest Challenge', description: 'Test your knowledge of compound growth concepts.' },
-                { title: 'Portfolio Diversification Quiz', description: 'How well do you understand diversification strategies?' },
-                { title: 'Risk & Reward Assessment', description: 'Evaluate your understanding of risk vs return tradeoffs.' },
-                { title: 'Stock Market Basics', description: 'Quick fire questions on how stock markets work.' },
-                { title: 'Bond Market Fundamentals', description: 'Test your bond market knowledge today.' },
-                { title: 'Financial Planning Essentials', description: 'Budgeting, saving, and planning — core skills quiz.' },
-            ];
-
-            // Pick a challenge based on day of year to rotate them
-            const dayOfYear = Math.floor(
-                (new Date().getTime() - new Date(new Date().getFullYear(), 0, 0).getTime()) / 86400000
-            );
-            const challenge = challenges[dayOfYear % challenges.length];
-
-            const [newChallenge] = await db
-                .insert(userDailyChallenges)
-                .values({
-                    userId,
-                    challengeDate: today,
-                    title: challenge.title,
-                    description: challenge.description,
-                    xpReward: XP_REWARDS.DAILY_CHALLENGE,
-                    completed: false,
-                })
-                .returning();
-
-            logger.info(`Daily challenge created for user: ${userId}`);
-            return newChallenge;
+            return {
+                ...challenge,
+                // xpReward = what the card should show: XP earned once passed, otherwise next attempt's XP
+                xpReward: challenge.completed ? xpEarned : nextAttemptXp,
+                maxAttempts,
+                attemptsUsed,
+                attemptsRemaining,
+                nextAttemptXp,
+                xpEarned,
+                hasInProgressAttempt: !!inProgress,
+                questionCount: DAILY_CHALLENGE_CONFIG.QUESTION_COUNT,
+                passThreshold: DAILY_CHALLENGE_CONFIG.PASS_THRESHOLD,
+            };
         } catch (error: any) {
             logger.error('Get daily challenge error', { error: error.message, userId });
             throw error instanceof ApiError ? error : ApiError.internal(error.message);
@@ -1104,77 +1261,428 @@ export class EducationService {
     }
 
     /**
-     * Complete today's daily challenge — awards XP
-     * POST /api/education/daily-challenge/complete
+     * Pick the questions for a new attempt
+     * Rules: user's level pool first (then lower levels if the pool is too small),
+     * never repeat a question already used today, prefer questions not seen in
+     * the last RECENT_DAYS days, then the ones seen longest ago
      */
-    static async completeDailyChallenge(userId: string) {
+    private static async pickDailyChallengeQuestions(
+        userId: string,
+        levelSlug: string,
+        today: string,
+        usedTodayIds: Set<string>
+    ) {
+        const levelOrder = ['beginner', 'intermediate', 'advanced', 'expert', 'master'];
+        const levelIndex = Math.max(0, levelOrder.indexOf(levelSlug));
+        // User's level first, then lower levels (closest first)
+        const tiers = levelOrder.slice(0, levelIndex + 1).reverse();
+
+        const bank = await db
+            .select()
+            .from(dailyChallengeQuestions)
+            .where(
+                and(
+                    eq(dailyChallengeQuestions.isActive, true),
+                    inArray(dailyChallengeQuestions.levelSlug, tiers)
+                )
+            );
+
+        // When each question was last shown to this user (previous days only)
+        const cutoff = new Date();
+        cutoff.setUTCDate(cutoff.getUTCDate() - DAILY_CHALLENGE_CONFIG.RECENT_DAYS);
+        const cutoffDate = cutoff.toISOString().split('T')[0];
+
+        const recentAttempts = await db
+            .select({
+                challengeDate: userDailyChallengeAttempts.challengeDate,
+                questionIds: userDailyChallengeAttempts.questionIds,
+            })
+            .from(userDailyChallengeAttempts)
+            .where(
+                and(
+                    eq(userDailyChallengeAttempts.userId, userId),
+                    gte(userDailyChallengeAttempts.challengeDate, cutoffDate)
+                )
+            );
+
+        const lastSeen = new Map<string, string>();
+        for (const attempt of recentAttempts) {
+            for (const id of (attempt.questionIds as string[]) || []) {
+                const prev = lastSeen.get(id);
+                if (!prev || attempt.challengeDate > prev) {
+                    lastSeen.set(id, attempt.challengeDate);
+                }
+            }
+        }
+
+        const shuffle = <T>(items: T[]): T[] => {
+            const copy = [...items];
+            for (let i = copy.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [copy[i], copy[j]] = [copy[j], copy[i]];
+            }
+            return copy;
+        };
+
+        const count = DAILY_CHALLENGE_CONFIG.QUESTION_COUNT;
+        const picked: typeof bank = [];
+
+        // Fill from each tier in order — never-seen first, then oldest-seen
+        for (const tier of tiers) {
+            if (picked.length >= count) break;
+
+            const candidates = bank.filter(q => q.levelSlug === tier && !usedTodayIds.has(q.id));
+            const unseen = shuffle(candidates.filter(q => !lastSeen.has(q.id)));
+            const seen = shuffle(candidates.filter(q => lastSeen.has(q.id)))
+                .sort((a, b) => lastSeen.get(a.id)!.localeCompare(lastSeen.get(b.id)!));
+
+            for (const q of [...unseen, ...seen]) {
+                if (picked.length >= count) break;
+                picked.push(q);
+            }
+        }
+
+        // Last resort: bank is too small — reuse questions from earlier attempts today
+        if (picked.length < count) {
+            const pickedIds = new Set(picked.map(q => q.id));
+            const reuse = shuffle(bank.filter(q => !pickedIds.has(q.id)));
+            for (const q of reuse) {
+                if (picked.length >= count) break;
+                picked.push(q);
+            }
+        }
+
+        if (picked.length < count) {
+            throw ApiError.internal('Not enough daily challenge questions available');
+        }
+
+        return shuffle(picked);
+    }
+
+    /**
+     * Format an attempt's questions for the frontend — WITHOUT correct answers
+     */
+    private static async buildDailyAttemptResponse(
+        attempt: typeof userDailyChallengeAttempts.$inferSelect,
+        challenge: typeof userDailyChallenges.$inferSelect
+    ) {
+        const ids = (attempt.questionIds as string[]) || [];
+        const rows = await db
+            .select()
+            .from(dailyChallengeQuestions)
+            .where(inArray(dailyChallengeQuestions.id, ids));
+
+        // Keep the order the attempt was created with
+        const questions = ids
+            .map(id => rows.find(r => r.id === id))
+            .filter((q): q is typeof rows[number] => !!q)
+            .map(q => ({
+                id: q.id,
+                question: q.question,
+                options: q.options,
+            }));
+
+        return {
+            attemptId: attempt.id,
+            attemptNumber: attempt.attemptNumber,
+            maxAttempts: DAILY_CHALLENGE_CONFIG.MAX_ATTEMPTS,
+            xpIfPassed: DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[attempt.attemptNumber - 1] ?? 0,
+            passThreshold: DAILY_CHALLENGE_CONFIG.PASS_THRESHOLD,
+            levelSlug: attempt.levelSlug,
+            title: challenge.title,
+            description: challenge.description,
+            totalQuestions: questions.length,
+            questions,
+        };
+    }
+
+    /**
+     * Start (or resume) today's challenge attempt — questions WITHOUT correct answers
+     * GET /api/education/daily-challenge/quiz
+     */
+    static async startDailyChallengeAttempt(userId: string) {
         try {
-            logger.info(`Completing daily challenge for user: ${userId}`);
+            logger.info(`Starting daily challenge attempt for user: ${userId}`);
+
+            const today = new Date().toISOString().split('T')[0];
+            const challenge = await this.getOrCreateTodayChallenge(userId, today);
+
+            if (challenge.completed) {
+                throw ApiError.conflict('You have already completed today\'s challenge. Come back tomorrow!');
+            }
+
+            const attempts = await db
+                .select()
+                .from(userDailyChallengeAttempts)
+                .where(eq(userDailyChallengeAttempts.challengeId, challenge.id))
+                .orderBy(asc(userDailyChallengeAttempts.attemptNumber));
+
+            // Resume an unfinished attempt — same questions, no extra attempt used
+            const inProgress = attempts.find(a => a.status === DAILY_ATTEMPT_STATUS.IN_PROGRESS);
+            if (inProgress) {
+                return await this.buildDailyAttemptResponse(inProgress, challenge);
+            }
+
+            if (attempts.length >= DAILY_CHALLENGE_CONFIG.MAX_ATTEMPTS) {
+                throw ApiError.badRequest('No attempts left today. A new challenge starts at midnight UTC.');
+            }
+
+            const progress = await this.getOrCreateProgress(userId);
+            const levelSlug = progress.currentLevelSlug || 'beginner';
+
+            const usedTodayIds = new Set<string>();
+            for (const a of attempts) {
+                for (const id of (a.questionIds as string[]) || []) usedTodayIds.add(id);
+            }
+
+            const picked = await this.pickDailyChallengeQuestions(userId, levelSlug, today, usedTodayIds);
+
+            let attempt: typeof userDailyChallengeAttempts.$inferSelect;
+            try {
+                const [created] = await db
+                    .insert(userDailyChallengeAttempts)
+                    .values({
+                        userId,
+                        challengeId: challenge.id,
+                        challengeDate: today,
+                        attemptNumber: attempts.length + 1,
+                        levelSlug,
+                        questionIds: picked.map(q => q.id),
+                        status: DAILY_ATTEMPT_STATUS.IN_PROGRESS,
+                        totalCount: picked.length,
+                    })
+                    .returning();
+                attempt = created;
+            } catch (insertError: any) {
+                // Two requests started at the same time — the unique index stopped the second one
+                const raced = await db
+                    .select()
+                    .from(userDailyChallengeAttempts)
+                    .where(
+                        and(
+                            eq(userDailyChallengeAttempts.challengeId, challenge.id),
+                            eq(userDailyChallengeAttempts.status, DAILY_ATTEMPT_STATUS.IN_PROGRESS)
+                        )
+                    )
+                    .limit(1);
+                if (raced.length === 0) throw insertError;
+                attempt = raced[0];
+            }
+
+            logger.info(`Daily challenge attempt ${attempt.attemptNumber} started for user: ${userId}`);
+            return await this.buildDailyAttemptResponse(attempt, challenge);
+        } catch (error: any) {
+            logger.error('Start daily challenge error', { error: error.message, userId });
+            throw error instanceof ApiError ? error : ApiError.internal(error.message);
+        }
+    }
+
+    /**
+     * Submit a daily challenge attempt — graded server-side
+     * POST /api/education/daily-challenge/submit
+     */
+    static async submitDailyChallenge(
+        userId: string,
+        attemptId: string,
+        answers: { questionId: string; selectedAnswer: string }[]
+    ) {
+        try {
+            logger.info(`Submitting daily challenge attempt: ${attemptId}, user: ${userId}`);
+
+            if (typeof attemptId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(attemptId)) {
+                throw ApiError.badRequest('A valid attemptId is required');
+            }
+
+            if (!Array.isArray(answers)) {
+                throw ApiError.badRequest('Answers must be an array');
+            }
 
             const today = new Date().toISOString().split('T')[0];
 
-            const challenge = await db
+            const found = await db
                 .select()
-                .from(userDailyChallenges)
+                .from(userDailyChallengeAttempts)
                 .where(
                     and(
-                        eq(userDailyChallenges.userId, userId),
-                        eq(userDailyChallenges.challengeDate, today)
+                        eq(userDailyChallengeAttempts.id, attemptId),
+                        eq(userDailyChallengeAttempts.userId, userId)
                     )
                 )
                 .limit(1);
 
-            if (challenge.length === 0) {
-                throw ApiError.notFound('No challenge found for today');
+            if (found.length === 0) {
+                throw ApiError.notFound('Attempt not found');
             }
 
-            if (challenge[0].completed) {
+            const attempt = found[0];
+
+            if (attempt.status === DAILY_ATTEMPT_STATUS.SUBMITTED) {
+                throw ApiError.conflict('This attempt was already submitted');
+            }
+
+            if (attempt.challengeDate !== today) {
+                throw ApiError.badRequest('This challenge has expired. Start today\'s challenge instead.');
+            }
+
+            // Load the attempt's questions (with correct answers) in attempt order
+            const ids = (attempt.questionIds as string[]) || [];
+            const rows = await db
+                .select()
+                .from(dailyChallengeQuestions)
+                .where(inArray(dailyChallengeQuestions.id, ids));
+            const questions = ids
+                .map(id => rows.find(r => r.id === id))
+                .filter((q): q is typeof rows[number] => !!q);
+
+            // Grade server-side — unanswered questions count as wrong
+            let correctCount = 0;
+            const gradedAnswers = questions.map(question => {
+                const given = answers.find(a => a.questionId === question.id);
+                const selectedAnswer = given?.selectedAnswer ? String(given.selectedAnswer).toUpperCase() : null;
+                const isCorrect = selectedAnswer === question.correctAnswer;
+                if (isCorrect) correctCount++;
                 return {
-                    message: 'Daily challenge already completed',
-                    xpAwarded: 0,
-                    alreadyCompleted: true,
+                    questionId: question.id,
+                    question: question.question,
+                    options: question.options,
+                    selectedAnswer,
+                    correctAnswer: question.correctAnswer,
+                    isCorrect,
+                    explanation: question.explanation,
                 };
+            });
+
+            const totalCount = questions.length;
+            const score = totalCount > 0 ? Math.round((correctCount / totalCount) * 100) : 0;
+            const passed = score >= DAILY_CHALLENGE_CONFIG.PASS_THRESHOLD;
+
+            // Make sure the progress row exists before XP is added
+            await this.getOrCreateProgress(userId);
+
+            const tierXp = DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[attempt.attemptNumber - 1] ?? 0;
+            let xpAwarded = 0;
+
+            await db.transaction(async (tx) => {
+                // Pass → mark the challenge complete (only if not already complete)
+                if (passed) {
+                    const completedRows = await tx
+                        .update(userDailyChallenges)
+                        .set({
+                            completed: true,
+                            completedAt: new Date(),
+                            xpReward: tierXp,
+                            updatedAt: new Date(),
+                        })
+                        .where(
+                            and(
+                                eq(userDailyChallenges.id, attempt.challengeId),
+                                eq(userDailyChallenges.completed, false)
+                            )
+                        )
+                        .returning({ id: userDailyChallenges.id });
+
+                    xpAwarded = completedRows.length > 0 ? tierXp : 0;
+                }
+
+                // Close the attempt — only if still in progress (blocks double submit)
+                const closed = await tx
+                    .update(userDailyChallengeAttempts)
+                    .set({
+                        status: DAILY_ATTEMPT_STATUS.SUBMITTED,
+                        score,
+                        correctCount,
+                        totalCount,
+                        passed,
+                        xpAwarded,
+                        submittedAnswers: answers,
+                        submittedAt: new Date(),
+                        updatedAt: new Date(),
+                    })
+                    .where(
+                        and(
+                            eq(userDailyChallengeAttempts.id, attempt.id),
+                            eq(userDailyChallengeAttempts.status, DAILY_ATTEMPT_STATUS.IN_PROGRESS)
+                        )
+                    )
+                    .returning({ id: userDailyChallengeAttempts.id });
+
+                if (closed.length === 0) {
+                    // Another request submitted it first — roll everything back
+                    throw ApiError.conflict('This attempt was already submitted');
+                }
+
+                // Award XP + log to the immutable ledger
+                if (xpAwarded > 0) {
+                    await tx
+                        .update(userEducationProgress)
+                        .set({
+                            totalXp: sql`${userEducationProgress.totalXp} + ${xpAwarded}`,
+                            updatedAt: new Date(),
+                        })
+                        .where(eq(userEducationProgress.userId, userId));
+
+                    await tx.insert(xpLedger).values({
+                        userId,
+                        amount: xpAwarded,
+                        reason: XP_REASONS.DAILY_CHALLENGE,
+                        referenceId: attempt.challengeId,
+                        description: `Passed daily challenge (attempt ${attempt.attemptNumber})`,
+                    });
+                }
+            });
+
+            // Check badges after XP award
+            if (xpAwarded > 0) {
+                await this.checkAndAwardBadges(userId);
             }
 
-            // Mark as complete
-            await db
-                .update(userDailyChallenges)
-                .set({
-                    completed: true,
-                    completedAt: new Date(),
-                    updatedAt: new Date(),
-                })
-                .where(
-                    and(
-                        eq(userDailyChallenges.userId, userId),
-                        eq(userDailyChallenges.challengeDate, today)
-                    )
-                );
+            const attemptsUsed = attempt.attemptNumber;
+            const attemptsRemaining = passed
+                ? 0
+                : Math.max(0, DAILY_CHALLENGE_CONFIG.MAX_ATTEMPTS - attemptsUsed);
+            const nextAttemptXp = attemptsRemaining > 0
+                ? (DAILY_CHALLENGE_CONFIG.XP_BY_ATTEMPT[attemptsUsed] ?? 0)
+                : 0;
 
-            // Award XP
-            const xpAmount = challenge[0].xpReward;
-            await this.awardXp(
-                userId,
-                xpAmount,
-                XP_REASONS.DAILY_CHALLENGE,
-                challenge[0].id,
-                `Completed daily challenge: ${challenge[0].title}`
-            );
+            logger.info(`Daily challenge submitted: attempt ${attempt.attemptNumber}, score: ${score}%, passed: ${passed}, XP: ${xpAwarded}`);
 
-            // Check badges
-            await this.checkAndAwardBadges(userId);
-
-            logger.info(`Daily challenge completed for user: ${userId}, XP: ${xpAmount}`);
+            let message: string;
+            if (passed) {
+                message = `Challenge complete! You earned ${xpAwarded} XP.`;
+            } else if (attemptsRemaining > 0) {
+                message = `You scored ${score}%. You need ${DAILY_CHALLENGE_CONFIG.PASS_THRESHOLD}% to pass. You have ${attemptsRemaining} attempt${attemptsRemaining === 1 ? '' : 's'} left today.`;
+            } else {
+                message = `You scored ${score}%. No attempts left today — a new challenge starts at midnight UTC.`;
+            }
 
             return {
-                message: 'Daily challenge completed!',
-                xpAwarded: xpAmount,
-                alreadyCompleted: false,
+                score,
+                correctCount,
+                totalCount,
+                passed,
+                passThreshold: DAILY_CHALLENGE_CONFIG.PASS_THRESHOLD,
+                xpAwarded,
+                attemptNumber: attempt.attemptNumber,
+                attemptsUsed,
+                attemptsRemaining,
+                maxAttempts: DAILY_CHALLENGE_CONFIG.MAX_ATTEMPTS,
+                nextAttemptXp,
+                challengeCompleted: passed,
+                gradedAnswers,
+                message,
             };
         } catch (error: any) {
-            logger.error('Complete daily challenge error', { error: error.message, userId });
+            logger.error('Submit daily challenge error', { error: error.message, userId, attemptId });
             throw error instanceof ApiError ? error : ApiError.internal(error.message);
         }
+    }
+
+    /**
+     * Old "tap to complete" endpoint — closed. XP is now earned only by passing the quiz
+     * POST /api/education/daily-challenge/complete
+     */
+    static async completeDailyChallenge(_userId: string): Promise<{ message: string }> {
+        throw ApiError.badRequest('The daily challenge must be completed by passing the quiz.');
     }
 }
 

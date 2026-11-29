@@ -370,6 +370,54 @@ export class EducationController {
             next(error);
         }
     }
+
+
+    /**
+     * GET /api/education/daily-challenge/quiz
+     * Start (or resume) today's daily challenge attempt — 5 questions without correct answers
+     */
+    static async startDailyChallengeAttempt(req: AuthRequest, res: Response, next: NextFunction) {
+        try {
+            const userId = req.user?.id!;
+
+            logger.info(`Start daily challenge attempt request for user: ${userId}`);
+
+            const attempt = await EducationService.startDailyChallengeAttempt(userId);
+
+            return ApiResponseUtil.success(
+                res,
+                attempt,
+                'Daily challenge attempt started',
+                200
+            );
+        } catch (error) {
+            next(error);
+        }
+    }
+
+    /**
+     * POST /api/education/daily-challenge/submit
+     * Submit a daily challenge attempt — grade, award tiered XP on pass
+     */
+    static async submitDailyChallenge(req: AuthRequest, res: Response, next: NextFunction) {
+        try {
+            const userId = req.user?.id!;
+            const { attemptId, answers } = req.body;
+
+            logger.info(`Submit daily challenge request for user: ${userId}`);
+
+            const result = await EducationService.submitDailyChallenge(userId, attemptId, answers);
+
+            return ApiResponseUtil.success(
+                res,
+                result,
+                result.message,
+                200
+            );
+        } catch (error) {
+            next(error);
+        }
+    }
 }
 
 export default EducationController;

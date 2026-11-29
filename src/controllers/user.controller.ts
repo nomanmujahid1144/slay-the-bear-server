@@ -195,4 +195,65 @@ export class UserController {
       next(error);
     }
   }
+
+  /**
+   * GET /api/users/delete-account/info
+   * Which subscriptions will be affected by deleting the account
+   */
+  static async getAccountDeletionInfo(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const userId = req.user?.id;
+
+      if (!userId) {
+        throw new Error('User ID not found in request');
+      }
+
+      const info = await UserService.getAccountDeletionInfo(userId);
+
+      return ApiResponseUtil.success(
+        res,
+        info,
+        'Account deletion info retrieved successfully',
+        200
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * POST /api/users/delete-account
+   * Permanently delete the authenticated user's account (password required)
+   */
+  static async deleteAccount(req: AuthRequest, res: Response, next: NextFunction) {
+    try {
+      const userId = req.user?.id;
+      const { password } = req.body;
+
+      if (!userId) {
+        throw new Error('User ID not found in request');
+      }
+
+      logger.info(`Delete account request for user: ${userId}`);
+
+      const result = await UserService.deleteAccount(userId, password);
+
+      // Log the web session out
+      res.clearCookie('accessToken');
+      res.clearCookie('refreshToken');
+
+      return ApiResponseUtil.success(
+        res,
+        {
+          stripeSubscriptionCancelled: result.stripeSubscriptionCancelled,
+          hasActiveIapSubscription: result.hasActiveIapSubscription,
+          iapPlatform: result.iapPlatform,
+        },
+        result.message,
+        200
+      );
+    } catch (error) {
+      next(error);
+    }
+  }
 }

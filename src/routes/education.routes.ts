@@ -117,4 +117,18 @@ router.get('/daily-challenge', authenticate, EducationController.getDailyChallen
  */
 router.post('/daily-challenge/complete', authenticate, EducationController.completeDailyChallenge);
 
+/**
+ * @route   GET /api/education/daily-challenge/quiz
+ * @desc    Start (or resume) today's daily challenge attempt — 5 questions without correct answers
+ * @access  Private (requires authentication)
+ */
+router.get('/daily-challenge/quiz', authenticate, EducationController.startDailyChallengeAttempt);
+
+/**
+ * @route   POST /api/education/daily-challenge/submit
+ * @desc    Submit a daily challenge attempt — grade, award tiered XP (150/100/50) on pass
+ * @access  Private (requires authentication)
+ */
+router.post('/daily-challenge/submit', authenticate, EducationController.submitDailyChallenge);
+
 export default router;
