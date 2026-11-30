@@ -24,7 +24,7 @@ export class FinleyController {
         try {
             const token = getUserToken(req);
             const clientIp = getClientIp(req);
-            logger.info('Finley chat request', { userId: req.user?.id, clientIp });
+            logger.info('Finley chat request', { userId: req.user?.id });
             const data = await FinleyService.sendMessage(token, clientIp, req.body);
             res.json(data);
         } catch (error: any) {
@@ -42,7 +42,7 @@ export class FinleyController {
         try {
             const token = getUserToken(req);
             const clientIp = getClientIp(req);
-            logger.info('Finley chat stream request', { userId: req.user?.id, clientIp });
+            logger.info('Finley chat stream request', { userId: req.user?.id });
 
             const upstream = await FinleyService.streamMessage(token, clientIp, req.body);
 
