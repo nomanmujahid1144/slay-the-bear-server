@@ -71,6 +71,37 @@ export class EducationService {
     }
 
     /**
+     * Server-side lock check — a level must be in the user's unlockedLevels
+     * Used by every endpoint that reads or earns XP inside a level
+     */
+    private static async assertLevelUnlocked(userId: string, levelSlug: string) {
+        const progress = await this.getOrCreateProgress(userId);
+        const unlockedLevels = (progress.unlockedLevels as string[]) || ['beginner'];
+
+        if (!unlockedLevels.includes(levelSlug)) {
+            throw ApiError.forbidden('This level is locked. Complete the previous level quiz to unlock it.');
+        }
+    }
+
+    /**
+     * Same lock check, starting from a module id (modules, lessons and module quizzes)
+     */
+    private static async assertModuleUnlocked(userId: string, moduleId: string) {
+        const rows = await db
+            .select({ slug: educationLevels.slug })
+            .from(educationModules)
+            .innerJoin(educationLevels, eq(educationLevels.id, educationModules.levelId))
+            .where(eq(educationModules.id, moduleId))
+            .limit(1);
+
+        if (rows.length === 0) {
+            throw ApiError.notFound('Level not found');
+        }
+
+        await this.assertLevelUnlocked(userId, rows[0].slug);
+    }
+
+    /**
      * Work out where the user should continue learning
      * Rule: first unfinished module in the HIGHEST unlocked level — so a user who
      * tested out of a level (passed its level quiz) is sent to the next level.
@@ -446,6 +477,8 @@ export class EducationService {
                 throw ApiError.notFound('Module not found');
             }
 
+            await this.assertModuleUnlocked(userId, module[0].id);
+
             const progress = await this.getOrCreateProgress(userId);
             const completedLessons = (progress.completedLessons as string[]) || [];
 
@@ -502,6 +535,8 @@ export class EducationService {
             }
 
             const l = lesson[0];
+
+            await this.assertModuleUnlocked(userId, l.moduleId);
 
             // Check sequential unlock — ensure previous lesson is complete
             const allModuleLessons = await db
@@ -561,6 +596,8 @@ export class EducationService {
             if (lesson.length === 0) {
                 throw ApiError.notFound('Lesson not found');
             }
+
+            await this.assertModuleUnlocked(userId, lesson[0].moduleId);
 
             const progress = await this.getOrCreateProgress(userId);
             const completedLessons = (progress.completedLessons as string[]) || [];
@@ -652,6 +689,8 @@ export class EducationService {
                 throw ApiError.notFound('Module not found');
             }
 
+            await this.assertModuleUnlocked(userId, module[0].id);
+
             const quiz = await db
                 .select()
                 .from(educationModuleQuizzes)
@@ -704,6 +743,8 @@ export class EducationService {
             if (module.length === 0) {
                 throw ApiError.notFound('Module not found');
             }
+
+            await this.assertModuleUnlocked(userId, module[0].id);
 
             const quiz = await db
                 .select()
@@ -821,6 +862,8 @@ export class EducationService {
                 throw ApiError.notFound('Level not found');
             }
 
+            await this.assertLevelUnlocked(userId, levelSlug);
+
             const quiz = await db
                 .select()
                 .from(educationLevelQuizzes)
@@ -873,6 +916,8 @@ export class EducationService {
             if (level.length === 0) {
                 throw ApiError.notFound('Level not found');
             }
+
+            await this.assertLevelUnlocked(userId, levelSlug);
 
             const quiz = await db
                 .select()

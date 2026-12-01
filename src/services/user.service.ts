@@ -1,5 +1,5 @@
 import { db } from '../db';
-import { users, subscriptions, subscriptionEntries, iapTransactions } from '../db/schema';
+import { users, subscriptions, subscriptionEntries, iapTransactions, billingRecordsArchive } from '../db/schema';
 import { eq, desc } from 'drizzle-orm';
 import { ApiError } from '../utils/ApiError';
 import { logger } from '../utils/logger';
@@ -435,7 +435,8 @@ export class UserService {
    *  1. verify password
    *  2. cancel Stripe subscriptions immediately — if this fails we stop, so a
    *     user is never left deleted-but-still-billed
-   *  3. delete the user row — every linked table is removed by ON DELETE CASCADE
+   *  3. copy payment facts into billing_records_archive (no personal data), then
+   *     delete the user row — every linked table is removed by ON DELETE CASCADE
    *  4. best-effort cleanup (sessions, profile pictures) — never fails the request
    */
   static async deleteAccount(
@@ -512,6 +513,50 @@ export class UserService {
       //    transactions, referrals, calculator history, Tradier connection and
       //    all education data (progress, XP, badges, quiz + daily challenge attempts)
       await db.transaction(async (tx) => {
+        // Keep only what accounting / compliance needs: copy payment facts (no name,
+        // email or user link) into billing_records_archive before the cascade removes them
+        const stripeRows = await tx
+          .select({
+            externalId: subscriptionEntries.invoiceId,
+            plan: subscriptions.plan,
+            period: subscriptions.period,
+            amount: subscriptionEntries.amount,
+            status: subscriptionEntries.status,
+            periodStart: subscriptionEntries.startDate,
+            periodEnd: subscriptionEntries.endDate,
+            paidAt: subscriptionEntries.createdAt,
+          })
+          .from(subscriptionEntries)
+          .innerJoin(subscriptions, eq(subscriptionEntries.subscriptionId, subscriptions.id))
+          .where(eq(subscriptions.userId, userId));
+
+        const iapRows = await tx
+          .select()
+          .from(iapTransactions)
+          .where(eq(iapTransactions.userId, userId));
+
+        const archiveRows = [
+          ...stripeRows.map((r) => ({ ...r, source: 'stripe' })),
+          ...iapRows.map((r) => ({
+            source: 'iap',
+            externalId: r.transactionId,
+            plan: r.productId,
+            period: null,
+            amount: null,
+            status: r.status,
+            periodStart: r.purchaseDate,
+            periodEnd: r.expiryDate,
+            paidAt: r.purchaseDate,
+          })),
+        ];
+
+        if (archiveRows.length > 0) {
+          await tx
+            .insert(billingRecordsArchive)
+            .values(archiveRows)
+            .onConflictDoNothing({ target: billingRecordsArchive.externalId });
+        }
+
         // referred_by is a plain uuid column (not a foreign key) — clear it on
         // users this account referred so nothing points at a deleted id
         await tx.update(users).set({ referredBy: null }).where(eq(users.referredBy, userId));

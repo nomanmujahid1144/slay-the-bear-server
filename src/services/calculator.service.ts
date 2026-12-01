@@ -850,7 +850,7 @@ export class CalculatorService {
 
     // Annualized mean return per asset
     const meanReturns = returns.map(assetReturns =>
-      (assetReturns.reduce((sum, val) => sum + val, 0) / assetReturns.length) * 12
+      (assetReturns.reduce((sum, val) => sum + val, 0) / assetReturns.length) * 52
     );
 
     // Max achievable return: concentrate weight on the best asset
@@ -990,10 +990,14 @@ export class CalculatorService {
         .filter((item) => item.date >= new Date(Date.now() - 5 * 365 * 24 * 60 * 60 * 1000))
         .map((entry) => entry.price);
 
-      if (prices.length < 260) {
-        const padding = Array(260 - prices.length).fill(prices[0] || 0);
-        return [...padding, ...prices];
+      if (prices.length < 52) {
+        throw new Error(`${symbol} has less than 1 year of price history`);
       }
+
+      // if (prices.length < 260) {
+      //   const padding = Array(260 - prices.length).fill(prices[0] || 0);
+      //   return [...padding, ...prices];
+      // }
 
       return prices.slice(-260);
     } catch (error) {
@@ -1118,7 +1122,11 @@ export class CalculatorService {
       const stockData = await this.fetchStocksBatched(symbols, apiKey);
 
       // Calculate returns
-      const prices = stockData.map((item) => item.data);
+      // const prices = stockData.map((item) => item.data);
+
+      // Use only weeks every symbol really has (a newer ETF shortens the window)
+      const minWeeks = Math.min(...stockData.map((item) => item.data.length));
+      const prices = stockData.map((item) => item.data.slice(-minWeeks));
 
       const returns = prices.map((priceArray) => {
         const percentageChanges = [];
@@ -1134,7 +1142,8 @@ export class CalculatorService {
 
       const optReturn = this.portfolioReturn(optimalWeights, returns);
       const optVolatility = this.portfolioVolatility(optimalWeights, returns);
-      const var95 = this.calculateVaR(optVolatility);
+      // const var95 = this.calculateVaR(optVolatility);
+      const var95 = this.calculateVaR(optVolatility, 1 / 12); // one month, matches the explanation text
       const potentialLoss = investmentAmount * Math.abs(var95);
       const sharpeRatio = (optReturn - riskFreeRate) / optVolatility;
 
@@ -1153,6 +1162,21 @@ export class CalculatorService {
         backtestAnnualized: backtest.annualizedReturn,
         years: backtest.years,
       });
+
+      // Tell the user when the target can't be reached with these symbols
+      if (Math.abs(optReturn - targetReturn) > 0.01) {
+        const pctText = (v: number) => (v * 100).toFixed(2) + '%';
+        explanation.splice(1, 0,
+          `Note: your target return of ${pctText(targetReturn)} cannot be matched exactly with the selected symbols. The closest achievable expected return is ${pctText(optReturn)}. Add lower-return or higher-return assets to move closer to your target.`
+        );
+      }
+
+      // Tell the user when a symbol has less than 5 years of history
+      if (backtest.years < 4.9) {
+        explanation.splice(explanation.length - 1, 0,
+          `Note: one or more selected symbols have less than 5 years of price history, so this analysis uses the most recent ${backtest.years.toFixed(1)} years that all symbols share.`
+        );
+      }
 
       return {
         portfolio: symbols.map((symbol, index) => ({

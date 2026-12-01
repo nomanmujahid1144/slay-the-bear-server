@@ -6,3 +6,4 @@ export * from './calculator-history.schema';
 export * from './iap.schema';
 export * from './trading.schema';
 export * from './education';
+export * from './billing-archive.schema';
