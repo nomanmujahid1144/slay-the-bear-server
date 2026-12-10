@@ -53,9 +53,20 @@ export function getIAPProduct(productId: string): IAPProduct | null {
   return hasOwn(IAP_PRODUCTS, productId) ? IAP_PRODUCTS[productId] : null;
 }
 
-/** True only if productId is a live product AND belongs to the given platform. */
+/** Product IDs now used on BOTH stores (the new iOS app reuses the Android IDs). */
+const SHARED_STORE_PRODUCT_IDS: ReadonlySet<string> = new Set([
+  'slythebear.monthly.basic',
+  'slythebear.annually.basic',
+  'slythebear.monthly.premium',
+  'slythebear.annually.premium',
+]);
+
+/** True only if productId is a live product AND is sold on the given platform. */
 export function isAcceptedProductForPlatform(productId: string, platform: IAPPlatform): boolean {
-  return getIAPProduct(productId)?.platform === platform;
+  const product = getIAPProduct(productId);
+  if (!product) return false;
+  if (product.platform === platform) return true;
+  return SHARED_STORE_PRODUCT_IDS.has(productId);
 }
 
 /**
