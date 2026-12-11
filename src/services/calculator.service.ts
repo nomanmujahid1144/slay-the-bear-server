@@ -836,86 +836,214 @@ export class CalculatorService {
   }
 
   // Profile Optimization
-  private static simpleOptimization(
+  // private static simpleOptimization(
+  //   returns: number[][],
+  //   targetReturn: number,
+  //   numAssets: number
+  // ): number[] {
+
+  //   const MIN_WEIGHT = 1 / (numAssets * 4);   // e.g. 12.5% for 2 assets, 6.25% for 4
+  //   const MAX_WEIGHT = 0.65;
+  //   const LEARNING_RATE = 0.003;
+  //   const ITERATIONS = 800;
+  //   const RETURN_PENALTY = 20.0;
+
+  //   // Annualized mean return per asset
+  //   const meanReturns = returns.map(assetReturns =>
+  //     (assetReturns.reduce((sum, val) => sum + val, 0) / assetReturns.length) * 52
+  //   );
+
+  //   // Max achievable return: concentrate weight on the best asset
+  //   const bestAssetIdx = meanReturns.indexOf(Math.max(...meanReturns));
+  //   const maxWeights = meanReturns.map((_, i) =>
+  //     i === bestAssetIdx ? MAX_WEIGHT : MIN_WEIGHT
+  //   );
+  //   const maxAchievableReturn = this.portfolioReturn(
+  //     this.clampAndNormalize(maxWeights, MIN_WEIGHT, MAX_WEIGHT),
+  //     returns
+  //   );
+
+  //   // Cap target at 95% of what's actually achievable with these symbols
+  //   const effectiveTarget = Math.min(targetReturn, maxAchievableReturn * 0.95);
+
+  //   // Return-weighted initialisation — bias toward high-return assets
+  //   const positiveReturns = meanReturns.map(r => Math.max(r, 0));
+  //   const totalPositive = positiveReturns.reduce((s, r) => s + r, 0);
+  //   let weights = this.clampAndNormalize(
+  //     totalPositive > 0
+  //       ? positiveReturns.map(r => r / totalPositive)
+  //       : new Array(numAssets).fill(1 / numAssets),
+  //     MIN_WEIGHT,
+  //     MAX_WEIGHT
+  //   );
+
+  //   for (let iter = 0; iter < ITERATIONS; iter++) {
+
+  //     // Penalty decays from 1.0 → 0.5 as we approach convergence
+  //     const decayFactor = 1 - (iter / ITERATIONS) * 0.5;
+  //     const covMatrix = this.calculateCovarianceMatrix(returns);
+  //     const portVol = this.portfolioVolatility(weights, returns);
+  //     const portReturn = this.portfolioReturn(weights, returns);
+
+  //     // Two-sided deviation — pulls the portfolio toward the target
+  //     // return from EITHER direction, not just when falling short.
+  //     // This is the fix: previously only under-shooting was penalized,
+  //     // so a low target had zero effect once the natural return exceeded it.
+  //     const deviation = portReturn - effectiveTarget;
+
+  //     // Volatility gradient: d(vol)/d(w_i)
+  //     const volGrad = new Array(numAssets).fill(0);
+  //     for (let i = 0; i < numAssets; i++) {
+  //       for (let j = 0; j < numAssets; j++) {
+  //         volGrad[i] += covMatrix[i][j] * weights[j];
+  //       }
+  //       volGrad[i] /= (portVol + 1e-10);
+  //     }
+
+  //     // Return penalty gradient: d((return-target)^2)/d(w_i)
+  //     // Positive deviation (overshooting) now pulls weights DOWN toward
+  //     // lower-return assets; negative deviation (undershooting) pulls UP.
+  //     const retGrad = meanReturns.map(r =>
+  //       2 * RETURN_PENALTY * decayFactor * deviation * r
+  //     );
+
+  //     // Combined update
+  //     for (let i = 0; i < numAssets; i++) {
+  //       weights[i] -= LEARNING_RATE * (volGrad[i] + retGrad[i]);
+  //     }
+
+  //     weights = this.clampAndNormalize(weights, MIN_WEIGHT, MAX_WEIGHT);
+  //   }
+
+  //   return weights;
+  // }
+  // Portfolio Optimization (Modern Portfolio Theory, long-only)
+  //
+  //   minimise   w' Σ w                  (portfolio variance, annualised)
+  //   subject to Σ w = 1                 (fully invested, no leverage)
+  //              0 <= w_i <= MAX_WEIGHT  (no short selling, max 25% per stock)
+  //              μ' w >= targetReturn    (meet or exceed the target)
+  //
+  // Solved exactly (to numerical precision) and deterministically — the same
+  // inputs always give the same weights:
+  //   1. Lagrangian:  minimise w'Σw − λ·μ'w  over the capped simplex
+  //   2. Inner problem solved with accelerated projected gradient (FISTA)
+  //   3. Smallest λ that reaches the target found by bisection
+  private static optimizeMinVariance(
     returns: number[][],
     targetReturn: number,
     numAssets: number
-  ): number[] {
+  ): { weights: number[]; maxAchievableReturn: number; targetAchievable: boolean } {
 
-    const MIN_WEIGHT = 1 / (numAssets * 4);   // e.g. 12.5% for 2 assets, 6.25% for 4
-    const MAX_WEIGHT = 0.65;
-    const LEARNING_RATE = 0.003;
-    const ITERATIONS = 800;
-    const RETURN_PENALTY = 20.0;
+    const MAX_WEIGHT = 0.25;
 
-    // Annualized mean return per asset
-    const meanReturns = returns.map(assetReturns =>
-      (assetReturns.reduce((sum, val) => sum + val, 0) / assetReturns.length) * 52
-    );
-
-    // Max achievable return: concentrate weight on the best asset
-    const bestAssetIdx = meanReturns.indexOf(Math.max(...meanReturns));
-    const maxWeights = meanReturns.map((_, i) =>
-      i === bestAssetIdx ? MAX_WEIGHT : MIN_WEIGHT
-    );
-    const maxAchievableReturn = this.portfolioReturn(
-      this.clampAndNormalize(maxWeights, MIN_WEIGHT, MAX_WEIGHT),
-      returns
-    );
-
-    // Cap target at 95% of what's actually achievable with these symbols
-    const effectiveTarget = Math.min(targetReturn, maxAchievableReturn * 0.95);
-
-    // Return-weighted initialisation — bias toward high-return assets
-    const positiveReturns = meanReturns.map(r => Math.max(r, 0));
-    const totalPositive = positiveReturns.reduce((s, r) => s + r, 0);
-    let weights = this.clampAndNormalize(
-      totalPositive > 0
-        ? positiveReturns.map(r => r / totalPositive)
-        : new Array(numAssets).fill(1 / numAssets),
-      MIN_WEIGHT,
-      MAX_WEIGHT
-    );
-
-    for (let iter = 0; iter < ITERATIONS; iter++) {
-
-      // Penalty decays from 1.0 → 0.5 as we approach convergence
-      const decayFactor = 1 - (iter / ITERATIONS) * 0.5;
-      const covMatrix = this.calculateCovarianceMatrix(returns);
-      const portVol = this.portfolioVolatility(weights, returns);
-      const portReturn = this.portfolioReturn(weights, returns);
-
-      // Two-sided deviation — pulls the portfolio toward the target
-      // return from EITHER direction, not just when falling short.
-      // This is the fix: previously only under-shooting was penalized,
-      // so a low target had zero effect once the natural return exceeded it.
-      const deviation = portReturn - effectiveTarget;
-
-      // Volatility gradient: d(vol)/d(w_i)
-      const volGrad = new Array(numAssets).fill(0);
-      for (let i = 0; i < numAssets; i++) {
-        for (let j = 0; j < numAssets; j++) {
-          volGrad[i] += covMatrix[i][j] * weights[j];
-        }
-        volGrad[i] /= (portVol + 1e-10);
-      }
-
-      // Return penalty gradient: d((return-target)^2)/d(w_i)
-      // Positive deviation (overshooting) now pulls weights DOWN toward
-      // lower-return assets; negative deviation (undershooting) pulls UP.
-      const retGrad = meanReturns.map(r =>
-        2 * RETURN_PENALTY * decayFactor * deviation * r
+    // 25% cap means the weights can only reach 100% with at least 4 assets
+    if (numAssets * MAX_WEIGHT < 1 - 1e-9) {
+      throw new Error(
+        `Please select at least ${Math.ceil(1 / MAX_WEIGHT)} symbols — no single stock can be more than ${MAX_WEIGHT * 100}% of the portfolio.`
       );
-
-      // Combined update
-      for (let i = 0; i < numAssets; i++) {
-        weights[i] -= LEARNING_RATE * (volGrad[i] + retGrad[i]);
-      }
-
-      weights = this.clampAndNormalize(weights, MIN_WEIGHT, MAX_WEIGHT);
     }
 
-    return weights;
+    // Annualised expected returns (μ) and covariance matrix (Σ) from weekly data
+    const mu = returns.map(r => (r.reduce((sum, v) => sum + v, 0) / r.length) * 52);
+    const cov = this.calculateCovarianceMatrix(returns).map(row => row.map(v => v * 52));
+
+    const retOf = (w: number[]) => w.reduce((sum, wi, i) => sum + wi * mu[i], 0);
+
+    // Highest return reachable under the cap: fill the best assets 25% each
+    const order = mu.map((m, i) => i).sort((a, b) => mu[b] - mu[a] || a - b);
+    const greedy = new Array(numAssets).fill(0);
+    let remaining = 1;
+    for (const i of order) {
+      const take = Math.min(MAX_WEIGHT, remaining);
+      greedy[i] = take;
+      remaining -= take;
+      if (remaining <= 1e-12) break;
+    }
+    const maxAchievableReturn = retOf(greedy);
+
+    // Target above what these symbols can deliver → best possible portfolio
+    if (targetReturn > maxAchievableReturn + 1e-9) {
+      return { weights: greedy, maxAchievableReturn, targetAchievable: false };
+    }
+
+    // Projection onto { 0 <= w <= cap, Σw = 1 } (bisection on the shift τ)
+    const project = (v: number[]): number[] => {
+      let lo = Math.min(...v) - MAX_WEIGHT;
+      let hi = Math.max(...v);
+      for (let k = 0; k < 100; k++) {
+        const tau = (lo + hi) / 2;
+        const total = v.reduce((sum, x) => sum + Math.min(Math.max(x - tau, 0), MAX_WEIGHT), 0);
+        if (total > 1) lo = tau; else hi = tau;
+      }
+      const tau = (lo + hi) / 2;
+      return v.map(x => Math.min(Math.max(x - tau, 0), MAX_WEIGHT));
+    };
+
+    // Step size from the largest eigenvalue of Σ (power iteration)
+    let vec = new Array(numAssets).fill(1 / Math.sqrt(numAssets));
+    let eig = 0;
+    for (let k = 0; k < 200; k++) {
+      const next = cov.map(row => row.reduce((sum, c, j) => sum + c * vec[j], 0));
+      const norm = Math.sqrt(next.reduce((sum, x) => sum + x * x, 0)) || 1;
+      eig = norm;
+      vec = next.map(x => x / norm);
+    }
+    const step = 1 / (2 * eig * 1.05 + 1e-12);
+
+    // minimise w'Σw − λ·μ'w  (convex) with FISTA, starting from `start`
+    const solve = (lambda: number, start: number[]): number[] => {
+      let w = project(start);
+      let y = w;
+      let t = 1;
+      for (let k = 0; k < 3000; k++) {
+        const grad = cov.map((row, i) =>
+          2 * row.reduce((sum, c, j) => sum + c * y[j], 0) - lambda * mu[i]
+        );
+        const wNext = project(y.map((yi, i) => yi - step * grad[i]));
+        const tNext = (1 + Math.sqrt(1 + 4 * t * t)) / 2;
+        y = wNext.map((wi, i) => wi + ((t - 1) / tNext) * (wi - w[i]));
+        w = wNext;
+        t = tNext;
+      }
+      return w;
+    };
+
+    const equal = new Array(numAssets).fill(1 / numAssets);
+
+    // λ = 0 is the global minimum-variance portfolio. If it already meets the
+    // target, the return constraint is not active — lowering the target again
+    // can never change the risk.
+    let best = solve(0, equal);
+    if (retOf(best) >= targetReturn) {
+      return { weights: best, maxAchievableReturn, targetAchievable: true };
+    }
+
+    // Otherwise find the smallest λ whose portfolio reaches the target
+    let lo = 0;
+    let hi = 1;
+    let wHi = solve(hi, best);
+    while (retOf(wHi) < targetReturn && hi < 1e7) {
+      lo = hi;
+      hi *= 4;
+      wHi = solve(hi, wHi);
+    }
+    if (retOf(wHi) < targetReturn) {
+      // Target is reachable only at the very edge — use the highest-return portfolio
+      return { weights: greedy, maxAchievableReturn, targetAchievable: true };
+    }
+    for (let k = 0; k < 50; k++) {
+      const mid = (lo + hi) / 2;
+      const wMid = solve(mid, wHi);
+      if (retOf(wMid) >= targetReturn) {
+        hi = mid;
+        wHi = wMid;
+      } else {
+        lo = mid;
+      }
+    }
+
+    return { weights: wHi, maxAchievableReturn, targetAchievable: true };
   }
 
   // Helper used above — extracted for reuse
@@ -1138,7 +1266,10 @@ export class CalculatorService {
       const numAssets = symbols.length;
 
       // Use simple optimization
-      const optimalWeights = this.simpleOptimization(returns, targetReturn, numAssets);
+      // const optimalWeights = this.simpleOptimization(returns, targetReturn, numAssets);
+      // Minimum-variance portfolio that meets the target (max 25% per stock)
+      const optimization = this.optimizeMinVariance(returns, targetReturn, numAssets);
+      const optimalWeights = optimization.weights;
 
       const optReturn = this.portfolioReturn(optimalWeights, returns);
       const optVolatility = this.portfolioVolatility(optimalWeights, returns);
@@ -1164,11 +1295,18 @@ export class CalculatorService {
       });
 
       // Tell the user when the target can't be reached with these symbols
-      if (Math.abs(optReturn - targetReturn) > 0.01) {
-        const pctText = (v: number) => (v * 100).toFixed(2) + '%';
-        explanation.splice(1, 0,
-          `Note: your target return of ${pctText(targetReturn)} cannot be matched exactly with the selected symbols. The closest achievable expected return is ${pctText(optReturn)}. Add lower-return or higher-return assets to move closer to your target.`
-        );
+      // if (Math.abs(optReturn - targetReturn) > 0.01) {
+      //   const pctText = (v: number) => (v * 100).toFixed(2) + '%';
+      //   explanation.splice(1, 0,
+      //     `Note: your target return of ${pctText(targetReturn)} cannot be matched exactly with the selected symbols. The closest achievable expected return is ${pctText(optReturn)}. Add lower-return or higher-return assets to move closer to your target.`
+      //   );
+      // }
+      const pctText = (v: number) => (v * 100).toFixed(2) + '%';
+      const warning = optimization.targetAchievable
+        ? null
+        : `Your target return of ${pctText(targetReturn)} cannot be reached with the selected symbols (maximum 25% per stock). The maximum achievable expected return is ${pctText(optimization.maxAchievableReturn)}, so the portfolio below is built for that return instead. Choose a lower target or add higher-return assets.`;
+      if (warning) {
+        explanation.splice(1, 0, `Note: ${warning}`);
       }
 
       // Tell the user when a symbol has less than 5 years of history
@@ -1192,7 +1330,10 @@ export class CalculatorService {
           potentialLoss: parseFloat(potentialLoss.toFixed(2)),
           annualizedReturn5Y: parseFloat((backtest.annualizedReturn * 100).toFixed(2)),
           totalValueAfter5Y: parseFloat(backtest.totalValue.toFixed(2)),
+          maxAchievableReturn: parseFloat((optimization.maxAchievableReturn * 100).toFixed(2)),
         },
+        targetAchievable: optimization.targetAchievable,
+        warning,
         explanation,
         inputs: {
           investmentAmount,
