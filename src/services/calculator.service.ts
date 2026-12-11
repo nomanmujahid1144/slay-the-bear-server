@@ -1271,12 +1271,17 @@ export class CalculatorService {
       const optimization = this.optimizeMinVariance(returns, targetReturn, numAssets);
       const optimalWeights = optimization.weights;
 
+      console.log('[OPT-BE] targetReturn=', targetReturn, 'riskFree=', riskFreeRate, 'symbols=', symbols.map(s => s.symbol).join(','));
+      console.log('[OPT-BE] maxAchievable=', optimization.maxAchievableReturn, 'achievable=', optimization.targetAchievable);
+      console.log('[OPT-BE] weights=', optimalWeights.map((w, i) => `${symbols[i].symbol}:${(w * 100).toFixed(2)}`).join(' '));
+
       const optReturn = this.portfolioReturn(optimalWeights, returns);
       const optVolatility = this.portfolioVolatility(optimalWeights, returns);
       // const var95 = this.calculateVaR(optVolatility);
       const var95 = this.calculateVaR(optVolatility, 1 / 12); // one month, matches the explanation text
       const potentialLoss = investmentAmount * Math.abs(var95);
       const sharpeRatio = (optReturn - riskFreeRate) / optVolatility;
+      console.log('[OPT-BE] expectedReturn=', optReturn, 'vol=', optVolatility, 'sharpe=', sharpeRatio);
 
       // Historical backtest with the optimized weights
       const backtest = this.backtestPortfolio(optimalWeights, prices, investmentAmount);
